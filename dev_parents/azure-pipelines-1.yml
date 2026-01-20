@@ -1,0 +1,132 @@
+trigger:
+  branches:
+    include:
+      - main
+      - feature
+
+pool: delpool
+
+variables:
+  workdir: '$(System.DefaultWorkingDirectory)/Dev/dev_parents'
+  service_connection: 'delConnection'
+
+stages:
+  # STAGE 1: Security Scanning
+  - stage: CodeSecurityScanning
+    displayName: 'Security Scans'
+    jobs:
+      - job: SecurityScans
+        steps:
+          - checkout: self
+          - task: tfsec@1
+            inputs:
+              version: 'v1.26.0'
+              dir: '$(System.DefaultWorkingDirectory)'
+
+          - task: PowerShell@2
+            displayName: 'Run Checkov'
+            continueOnError: true
+            inputs:
+              targetType: 'inline'
+              script: checkov -d . --soft-fail -o junitxml > checkov-result.xml
+
+          - task: PublishTestResults@2
+            condition: succeededOrFailed()
+            inputs:
+              testResultsFormat: 'JUnit'
+              testResultsFiles: 'checkov-result.xml'
+              testRunTitle: 'Checkov-Analysis'
+
+          - task: PowerShell@2
+            displayName: 'Run Terrascan'
+            continueOnError: true
+            inputs:
+              targetType: 'inline'
+              script: terrascan scan -d . -o junit-xml > terrascan-result.xml
+
+          - task: PublishTestResults@2
+            condition: succeededOrFailed()
+            inputs:
+              testResultsFormat: 'JUnit'
+              testResultsFiles: 'terrascan-result.xml'
+              testRunTitle: 'Terrascan-Analysis'
+
+  # STAGE 2: Terraform Plan
+  - stage: TerraformExecution
+    displayName: 'Terraform Plan'
+    dependsOn: CodeSecurityScanning
+    condition: succeeded()
+    jobs:
+      - job: TerraformJob
+        steps:
+          - checkout: self
+          - task: TerraformInstaller@1
+            inputs:
+              terraformVersion: 'latest'
+          - task: TerraformTask@4
+            displayName: 'TF Init'
+            inputs:
+              provider: 'azurerm'
+              command: 'init'
+              workingDirectory: '$(workdir)'
+              backendServiceArm: '$(service_connection)'
+              backendAzureRmResourceGroupName: 'Storage_india'
+              backendAzureRmStorageAccountName: 'mynameisanthony'
+              backendAzureRmContainerName: 'productionandthony'
+              backendAzureRmKey: 'del.tfstate'
+          - task: TerraformTask@4
+            displayName: 'TF Plan'
+            inputs:
+              provider: 'azurerm'
+              command: 'plan'
+              workingDirectory: '$(workdir)'
+              environmentServiceNameAzureRM: '$(service_connection)'
+
+  # STAGE 3: Manual Approval (CORRECTED)
+  - stage: Manual_approval
+    displayName: 'Manual Approval Required'
+    dependsOn: TerraformExecution
+    jobs:
+      - job: Approval
+        displayName: 'Wait for Approval'
+        pool: server # VVI: ManualValidation needs 'server' pool
+        timeoutInMinutes: 1440 # Max 1 day
+        steps:
+        - task: ManualValidation@1
+          inputs:
+            notifyUsers: 's03g99@gmail.com'
+            instructions: 'Please review the Terraform Plan output for VNET creation.'
+            onTimeout: 'reject'
+
+  # STAGE 4: Terraform Apply (CORRECTED)
+  - stage: Terraform_Apply
+    displayName: 'Terraform Apply'
+    dependsOn: Manual_approval
+    jobs:
+      - job: TerraformApply
+        steps:
+        - checkout: self
+        - task: TerraformInstaller@1
+          inputs:
+            terraformVersion: 'latest'
+        
+        # VVI: Apply se pehle Init karna zaroori hai
+        - task: TerraformTask@4
+          displayName: 'TF Init'
+          inputs:
+            provider: 'azurerm'
+            command: 'init'
+            workingDirectory: '$(workdir)'
+            backendServiceArm: '$(service_connection)'
+            backendAzureRmResourceGroupName: 'DevResourceGroup'
+            backendAzureRmStorageAccountName: 'kumarambeyaptt'
+            backendAzureRmContainerName: 'containerone'
+            backendAzureRmKey: 'del.tfstate'
+
+        - task: TerraformTask@4
+          displayName: 'TF Apply'
+          inputs:
+            provider: 'azurerm'
+            command: 'apply'
+            workingDirectory: '$(workdir)'
+            environmentServiceNameAzureRM: '$(service_connection)'

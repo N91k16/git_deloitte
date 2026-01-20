@@ -1,0 +1,174 @@
+# ------------------------------------------------
+# Trigger Configuration
+# ------------------------------------------------
+trigger:
+  branches:
+    include:
+      - main
+
+pool:
+  name: delPool
+
+variables:
+  - name: Work_Dir
+    value: '$(System.DefaultWorkingDirectory)/HubnSpoke/parent_module'
+
+  - name: Service_Connection
+    value: DelServiceConnection
+
+# ------------------------------------------------
+# Stage 1: Code Security Scanning
+# ------------------------------------------------
+stages:
+- stage: CodeSecurityScanning
+  displayName: Code Security & Compliance Scanning
+  jobs:
+    - job: SecurityScans
+      displayName: Run IaC Security Scans
+      steps:
+
+        # ---------- Install tfsec (Windows SAFE) ----------
+        - task: PowerShell@2
+          displayName: Install tfsec
+          inputs:
+            targetType: inline
+            script: |
+              $tfsecVersion = "v1.28.1"
+              $tfsecUrl = "https://github.com/aquasecurity/tfsec/releases/download/$tfsecVersion/tfsec-windows-amd64.exe"
+              $tfsecPath = "$(Agent.TempDirectory)\tfsec.exe"
+
+              Invoke-WebRequest -Uri $tfsecUrl -OutFile $tfsecPath
+              & $tfsecPath --version
+
+        # ---------- Run tfsec ----------
+        - task: PowerShell@2
+          displayName: Run tfsec Scan
+          continueOnError: true
+          inputs:
+            targetType: inline
+            script: |
+              & "$(Agent.TempDirectory)\tfsec.exe" "$(System.DefaultWorkingDirectory)\HubnSpoke" `
+                --format junit `
+                --out tfsec-results.xml
+
+        - task: PublishTestResults@2
+          displayName: Publish tfsec Results
+          inputs:
+            testResultsFormat: JUnit
+            testResultsFiles: tfsec-results.xml
+            testRunTitle: tfsec-IaC-Scan
+
+        # ---------- Checkov ----------
+        - task: PowerShell@2
+          displayName: Run Checkov Scan
+          continueOnError: true
+          inputs:
+            targetType: inline
+            script: |
+              checkov -d "$(System.DefaultWorkingDirectory)\HubnSpoke" -o junitxml > checkov-results.xml
+
+        - task: PublishTestResults@2
+          displayName: Publish Checkov Results
+          inputs:
+            testResultsFormat: JUnit
+            testResultsFiles: checkov-results.xml
+            testRunTitle: Checkov-IaC-Scan
+
+        # ---------- Terrascan ----------
+        - task: PowerShell@2
+          displayName: Run Terrascan
+          continueOnError: true
+          inputs:
+            targetType: inline
+            script: |
+              terrascan scan -d "$(System.DefaultWorkingDirectory)\HubnSpoke" -o junit-xml > terrascan-results.xml
+
+        - task: PublishTestResults@2
+          displayName: Publish Terrascan Results
+          inputs:
+            testResultsFormat: JUnit
+            testResultsFiles: terrascan-results.xml
+            testRunTitle: Terrascan-IaC-Scan
+
+# ------------------------------------------------
+# Stage 2: Infracost
+# ------------------------------------------------
+- stage: infracost
+  displayName: Infracost Cost Estimation
+  dependsOn: CodeSecurityScanning
+  jobs:
+    - job: infracostChecking
+      displayName: Infracost Scan
+      steps:
+
+        - task: PowerShell@2
+          displayName: Install Infracost
+          inputs:
+            targetType: inline
+            script: |
+              $infracostUrl = "https://infracost.io/downloads/latest/infracost-windows-amd64.exe"
+              $infracostPath = "$(Agent.TempDirectory)\infracost.exe"
+
+              Invoke-WebRequest -Uri $infracostUrl -OutFile $infracostPath
+              & $infracostPath --version
+
+        - task: PowerShell@2
+          displayName: Run Infracost Breakdown
+          env:
+            INFRACOST_API_KEY: $(INFRACOST_API_KEY)
+          inputs:
+            targetType: inline
+            script: |
+              & "$(Agent.TempDirectory)\infracost.exe" breakdown `
+                --path "$(System.DefaultWorkingDirectory)\HubnSpoke" `
+                --out-file infracost-base.json
+
+        - task: PublishBuildArtifacts@1
+          displayName: Publish Infracost Report
+          inputs:
+            pathToPublish: infracost-base.json
+            artifactName: infracost
+
+# ------------------------------------------------
+# Stage 3: Terraform Init, Validate & Plan
+# ------------------------------------------------
+- stage: Terraform_Init_Validate_Plan
+  displayName: Terraform Init, Validate & Plan
+  dependsOn:
+    - CodeSecurityScanning
+    - infracost
+  jobs:
+    - job: TerraformPlan
+      displayName: Terraform Planning
+      steps:
+
+        - task: TerraformInstaller@1
+          displayName: Install Terraform
+          inputs:
+            terraformVersion: 1.6.6
+
+        - task: TerraformTask@5
+          displayName: Terraform Init
+          inputs:
+            provider: azurerm
+            command: init
+            workingDirectory: $(Work_Dir)
+            backendServiceArm: $(Service_Connection)
+            backendAzureRmStorageAccountName: meranoonestorage
+            backendAzureRmContainerName: statecontainer
+            backendAzureRmKey: my.tfstate
+
+        - task: TerraformTask@5
+          displayName: Terraform Validate
+          inputs:
+            provider: azurerm
+            command: validate
+            workingDirectory: $(Work_Dir)
+
+        - task: TerraformTask@5
+          displayName: Terraform Plan
+          inputs:
+            provider: azurerm
+            command: plan
+            workingDirectory: $(Work_Dir)
+            environmentServiceNameAzureRM: $(Service_Connection)
